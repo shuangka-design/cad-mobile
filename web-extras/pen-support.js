@@ -10,6 +10,7 @@
 //               ปากกาแตะ = คลิก, ลากปากกา = ลาก (เหมือนเมาส์)
 //   🎯 แม่นยำ : กันฝ่ามือเหมือน ✍️ + แตะปากกาแล้วลาก = เลื่อน crosshair ดูจุด snap,
 //               ยกปากกา = คลิกจุดนั้น (เหมาะกับการเลือกจุด endpoint/midpoint/intersection)
+//   ⌨        : เปิดช่องพิมพ์คำสั่ง (เรียกคีย์บอร์ดบนจอได้แน่นอน) พิมพ์แล้วกด Enter = ส่งเข้า command line
 //   ⏎ / Esc  : ส่งปุ่ม Enter / Escape ให้โปรแกรม (จบ-ทำซ้ำคำสั่ง / ยกเลิก)
 // ปุ่มข้างปากกา (ถ้าระบบส่งมาให้แอป) = Enter
 // กดปุ่มโหมดค้าง 1.5 วินาที = เปิด/ปิดหน้าต่าง debug ดูค่าที่ปากกาส่งมา
@@ -35,6 +36,7 @@
   function isCanvas(t) { return !!t && t.tagName === 'CANVAS'; }
   function canvas() { return document.querySelector('canvas'); }
   function isUi(t) { return !!t && !!t.closest && !!t.closest('#cad-pen-ui'); }
+  function isCmd(t) { return !!t && !!t.closest && !!t.closest('#cad-cmd-ui'); }
   function block(e) { e.stopImmediatePropagation(); if (e.cancelable) e.preventDefault(); }
 
   // ------------------------------------------------------------------ แถบปุ่มลอย
@@ -58,6 +60,7 @@
   }
   mkBtn('drag', '⠿');
   var modeBtn = mkBtn('mode', LABEL[curMode()]);
+  mkBtn('kbd', '⌨');
   mkBtn('enter', '⏎');
   mkBtn('esc', 'Esc');
 
@@ -70,6 +73,7 @@
   }
   function mount() {
     document.body.appendChild(bar);
+    document.body.appendChild(cmdBar);
     var saved = null;
     try { saved = JSON.parse(store.getItem('cadPenBarPos') || 'null'); } catch (_) {}
     if (saved) placeBar(saved.x, saved.y);
@@ -114,6 +118,7 @@
       }
       if (action === 'enter') sendKey('Enter');
       if (action === 'esc') sendKey('Escape');
+      if (action === 'kbd') toggleCmd();
     } else if (e.type === 'pointercancel') {
       clearTimeout(pressTimer);
     }
@@ -121,23 +126,117 @@
   }
 
   // ------------------------------------------------------------------ ส่งปุ่มคีย์บอร์ด
+  // egui รับ keydown/keyup ที่ canvas และสนใจเฉพาะตอนที่ canvas (หรือช่องข้อความของ egui) มี focus
+  function keyEvent(target, type, key) {
+    var code = '';
+    if (key === 'Enter' || key === 'Escape' || key === 'Backspace') code = key;
+    else if (key === ' ') code = 'Space';
+    else if (/^[a-z]$/i.test(key)) code = 'Key' + key.toUpperCase();
+    else if (/^[0-9]$/.test(key)) code = 'Digit' + key;
+    var kc = key === 'Enter' ? 13 : key === 'Escape' ? 27 : key === 'Backspace' ? 8
+           : (key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0);
+    var ev = new KeyboardEvent(type, { key: key, code: code, bubbles: true, cancelable: true, composed: true });
+    try {
+      Object.defineProperty(ev, 'keyCode', { get: function () { return kc; } });
+      Object.defineProperty(ev, 'which', { get: function () { return kc; } });
+    } catch (_) {}
+    target.dispatchEvent(ev);
+  }
+  function focusCanvasIfNeeded(c) {
+    var ae = document.activeElement;
+    if (!ae || ae === document.body || ae === document.documentElement || isCmd(ae)) {
+      try { c.focus({ preventScroll: true }); } catch (_) {}
+    }
+  }
   function sendKey(key) {
     var c = canvas();
     if (!c) return;
-    var ae = document.activeElement;
-    if (!ae || ae === document.body || ae === document.documentElement) {
-      try { c.focus({ preventScroll: true }); } catch (_) {}
-    }
-    var code = key === 'Enter' ? 13 : (key === 'Escape' ? 27 : 0);
+    focusCanvasIfNeeded(c);
+    synthesizing = true;
+    try { keyEvent(c, 'keydown', key); keyEvent(c, 'keyup', key); }
+    finally { synthesizing = false; }
+  }
+  function sendText(text) {
+    var c = canvas();
+    if (!c) return;
+    focusCanvasIfNeeded(c);
     synthesizing = true;
     try {
-      ['keydown', 'keyup'].forEach(function (type) {
-        var ev = new KeyboardEvent(type, { key: key, code: key, bubbles: true, cancelable: true, composed: true });
-        try { Object.defineProperty(ev, 'keyCode', { get: function () { return code; } }); } catch (_) {}
-        c.dispatchEvent(ev);
-      });
+      Array.from(text).forEach(function (ch) { keyEvent(c, 'keydown', ch); keyEvent(c, 'keyup', ch); });
+      keyEvent(c, 'keydown', 'Enter');
+      keyEvent(c, 'keyup', 'Enter');
     } finally { synthesizing = false; }
   }
+
+  // ------------------------------------------------------------------ ช่องพิมพ์คำสั่ง (⌨)
+  // ใช้ <input> จริงของ HTML เพื่อให้คีย์บอร์ดบนจอ Android ขึ้นแน่นอน แล้วส่งตัวอักษรต่อให้ egui
+  var cmdBar = document.createElement('form');
+  cmdBar.id = 'cad-cmd-ui';
+  cmdBar.setAttribute('autocomplete', 'off');
+  Object.assign(cmdBar.style, {
+    position: 'fixed', top: '8px', left: '50%', transform: 'translateX(-50%)',
+    zIndex: '2147483647', display: 'none', gap: '6px', alignItems: 'center',
+    background: 'rgba(30,30,30,0.9)', border: '1px solid #888', borderRadius: '12px', padding: '6px'
+  });
+  var cmdInput = document.createElement('input');
+  cmdInput.type = 'text';
+  cmdInput.setAttribute('autocomplete', 'off');
+  cmdInput.setAttribute('autocapitalize', 'off');
+  cmdInput.setAttribute('autocorrect', 'off');
+  cmdInput.setAttribute('spellcheck', 'false');
+  cmdInput.setAttribute('enterkeyhint', 'send');
+  cmdInput.setAttribute('lang', 'en');
+  cmdInput.placeholder = 'คำสั่ง เช่น L, C, OFFSET, @10,0  แล้วกด Enter';
+  Object.assign(cmdInput.style, {
+    width: 'min(60vw, 520px)', font: '16px monospace', padding: '8px 10px',
+    borderRadius: '8px', border: '1px solid #666', background: '#111', color: '#fff', outline: 'none'
+  });
+  function mkCmdBtn(text, onTap) {
+    var b = document.createElement('div');
+    b.textContent = text;
+    Object.assign(b.style, {
+      padding: '8px 12px', font: '15px sans-serif', color: '#fff', background: '#444',
+      borderRadius: '8px', userSelect: 'none', webkitUserSelect: 'none'
+    });
+    // pointerdown + preventDefault = ช่องพิมพ์ไม่เสีย focus คีย์บอร์ดไม่หุบ
+    b.addEventListener('pointerdown', function (e) { e.preventDefault(); });
+    b.addEventListener('click', function (e) { e.preventDefault(); onTap(); });
+    cmdBar.appendChild(b);
+    return b;
+  }
+  cmdBar.appendChild(cmdInput);
+  mkCmdBtn('⏎', function () { submitCmd(); });
+  mkCmdBtn('Esc', function () { cmdInput.value = ''; sendKey('Escape'); refocusCmd(); });
+  mkCmdBtn('✕', function () { hideCmd(); });
+
+  cmdBar.addEventListener('submit', function (e) { e.preventDefault(); submitCmd(); });
+  // กันไม่ให้ event จากช่องพิมพ์ไหลไปถึงตัวรับของ egui บน document
+  ['pointerup', 'mousemove', 'touchmove', 'touchend', 'keydown', 'keyup', 'paste', 'copy', 'cut']
+    .forEach(function (t) { cmdBar.addEventListener(t, function (e) { e.stopPropagation(); }); });
+
+  function submitCmd() {
+    var text = cmdInput.value;
+    cmdInput.value = '';
+    sendText(text);           // ช่องว่าง + Enter = Enter เปล่า (ทำซ้ำคำสั่งล่าสุด)
+    refocusCmd();
+  }
+  function refocusCmd() {
+    // รอให้ egui รับตัวอักษรในเฟรมถัดไปก่อน แล้วค่อยคืน focus ให้ช่องพิมพ์ (คีย์บอร์ดยังเปิดอยู่)
+    setTimeout(function () {
+      if (cmdBar.style.display !== 'none') { try { cmdInput.focus({ preventScroll: true }); } catch (_) {} }
+    }, 120);
+  }
+  function showCmd() {
+    cmdBar.style.display = 'flex';
+    try { cmdInput.focus({ preventScroll: true }); } catch (_) {}
+  }
+  function hideCmd() {
+    cmdBar.style.display = 'none';
+    cmdInput.blur();
+    var c = canvas();
+    if (c) { try { c.focus({ preventScroll: true }); } catch (_) {} }
+  }
+  function toggleCmd() { if (cmdBar.style.display === 'none') showCmd(); else hideCmd(); }
 
   // ------------------------------------------------------------------ จำลองเมาส์ให้ egui
   function synthMouse(kind, src) {
@@ -210,6 +309,7 @@
 
   function onTouch(e) {
     if (synthesizing) return;
+    if (isCmd(e.target)) return;
     if (isUi(e.target)) { block(e); return; }
     if (!penMode()) return;
     if (e.touches.length >= 2) tGesture = true;
@@ -221,6 +321,7 @@
 
   function onPointer(e) {
     if (synthesizing) return;
+    if (isCmd(e.target)) return;
     if (isUi(e.target)) { onUi(e); return; }
     if (debug && e.pointerType !== 'mouse') showDebug(e);
     if (e.pointerType === 'pen') {
@@ -232,6 +333,7 @@
 
   function onMouse(e) {
     if (synthesizing) return;
+    if (isCmd(e.target)) return;
     if (isUi(e.target)) { block(e); return; }
     if (e.button === 2 && Date.now() - lastBarrelAt < 800) block(e);
   }
